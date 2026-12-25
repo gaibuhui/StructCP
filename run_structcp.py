@@ -2,8 +2,12 @@
 
 Install numpy scipy scikit-learn torch torch-geometric threadpoolctl.
 Review experiments also require xgboost. Temporal replay requires pandas.
+Tested with Python 3.9.25, torch 2.0.1+cu118, torch-geometric 2.6.1,
+numpy 1.24.4, scipy 1.13.1, scikit-learn 1.6.1, threadpoolctl 3.6.0,
+xgboost 2.1.4 and pandas 2.3.3. Use pytest for the tests.
 Examples (run from this directory):
   python run_structcp.py --dataset demo --device cpu
+  python run_structcp.py --dataset YelpChi --seed 610201 --runs 10 --deterministic
   python run_structcp.py --dataset Amazon --seed 610201 --runs 10 --controls
   python run_structcp.py --dataset YelpChi --seed 610401 --runs 10 --review
   python run_structcp.py --dataset Elliptic --seed 508301 --runs 3 --model GAT
@@ -14,11 +18,21 @@ Use --root to specify the datasets directory. Expected paths:
   TFS/processed/TFinance.npz with feature, label and edge_index (2 x E)
   EllipticBitcoin/ in the PyG EllipticBitcoinDataset layout.
 Target labels define the evaluation split and retrospective metrics only.
+For pool-based policies, tail_gap and eq16_pass use test-normal labels.
+eq18_status uses only scores and the supplied upper bound --q-max.
+certificate_05 additionally requires pool_tail <= 0.05. Without a bound,
+only failure for all admissible bounds is conclusive. A pass assumes a
+valid bound for this batch. Never estimate the bound from evaluation labels.
+Use --deterministic to require deterministic PyTorch kernels (may raise).
+For replication set PYTHONHASHSEED=0 before launch and match the runtime
+versions in each full row. Repeated GPU fits can vary even with this flag. Keep
+each pool tail paired with the alarm count from the very same output row.
 All fits start from scratch. Output is written to stdout, no checkpoints required.
 """
 
 from pathlib import Path
-import argparse, json
+import argparse, json, os, platform, random
+from importlib.metadata import version
 from types import SimpleNamespace
 import numpy as np
 import scipy.sparse as sp
@@ -181,10 +195,56 @@ def audit(z, w, draws, seed):
         )
 
 
+def runtime(device):
+    return dict(
+        python=platform.python_version(),
+        platform=platform.system(),
+        packages={
+            k: version(k)
+            for k in (
+                "numpy",
+                "scipy",
+                "scikit-learn",
+                "torch",
+                "torch-geometric",
+                "threadpoolctl",
+            )
+        },
+        device=str(device),
+        gpu=torch.cuda.get_device_name(device)
+        if str(device).startswith("cuda")
+        else None,
+        cuda=torch.version.cuda,
+        threads=torch.get_num_threads(),
+        deterministic=torch.are_deterministic_algorithms_enabled(),
+        hash_seed=os.environ.get("PYTHONHASHSEED"),
+        cublas=os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
+    )
+
+
+def diagnostics(z, s, hi, v, w, q_max):
+    check = review.monitor(s, v, w, hi, q_max)
+    gap = review.tail(v, w, hi, np.sort(s[~z]))[0]
+    return dict(**check, tail_gap=gap, eq16_pass=gap <= 0)
+
+
 def run(args):
+    q_max = getattr(args, "q_max", None)
+    if q_max is not None and not 0 <= q_max < 1:
+        raise ValueError("q_max must lie in [0,1)")
+    if getattr(args, "deterministic", False):
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        torch.use_deterministic_algorithms(True)
+        torch.backends.cudnn.benchmark = False
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
     data, y = load(args.root, args.dataset)
     edge, hg, xe = prepare(data, args.device, args.model)
     for seed in range(args.seed, args.seed + args.runs):
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
         tr, val, cal, test, _ = g.split(data.x.numpy(), y, seed)
         if any(len(np.unique(y[idx])) < 2 for idx in (tr, val, test)):
             raise ValueError("Training, validation and evaluation need both classes")
@@ -207,7 +267,8 @@ def run(args):
                 arm=mode,
                 **evaluate(z, s, pred),
                 min_deferred=review.prefix_min(s, z),
-                tail_gap=review.tail(v, w, hi, np.sort(s[~z]))[0],
+                **diagnostics(z, s, hi, v, w, q_max),
+                **({"runtime": runtime(args.device)} if mode == "full" else {}),
             )
         if args.controls:
             for name, s, pred in separate(data, xe, q):
@@ -220,8 +281,13 @@ def run(args):
             torch.manual_seed(seed)
             adapted = adapt(model, data.x.to(args.device), edge, 70).cpu().numpy()
             for mode in ["full", "fixed"]:
-                s, pred, *_ = cp.policy(dict(q, raw=adapted), mode)
-                yield dict(**meta, arm="adapted_" + mode, **evaluate(z, s, pred))
+                s, pred, _, hi, _, v, w, _ = cp.policy(dict(q, raw=adapted), mode)
+                yield dict(
+                    **meta,
+                    arm="adapted_" + mode,
+                    **evaluate(z, s, pred),
+                    **diagnostics(z, s, hi, v, w, q_max),
+                )
         if args.review or args.audits:
             s, pred, *_ = cp.policy(q)
             x = review.features(data)[1]
@@ -277,6 +343,16 @@ if __name__ == "__main__":
         type=int,
         default=0,
         help="Number of same-batch randomized audit simulations per ranking",
+    )
+    p.add_argument(
+        "--q-max",
+        type=float,
+        help="Operator-provided anomaly fraction upper bound in [0,1)",
+    )
+    p.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="Require deterministic PyTorch kernels",
     )
     args = p.parse_args()
     torch.set_num_threads(2)

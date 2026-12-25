@@ -1,7 +1,10 @@
 """Optional TUNE comparison on a frozen BWGNN.
 
 Place the original TUNE models_GADBench package on PYTHONPATH to use this
-diagnostic. No third-party sources or model files are bundled.
+diagnostic. The tested models_GADBench/aligner.py has SHA-256
+4d4153c8b5ddf725d62ff19edc25ab5716c3eb86d06691d9dcbd22dbb3d2f816.
+Its forward path uses X + Linear(X). The two 64-wide edge layers are inactive.
+No third-party sources or model files are bundled.
 """
 
 import torch

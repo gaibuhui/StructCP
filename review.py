@@ -85,6 +85,63 @@ def prefix_min(s, y):
     return int(max(0, right - left))
 
 
+def monitor(scores, v, w, threshold, q_max=None):
+    """Eq. 18 on the whole right tail, then the separate 5% pool condition.
+    No labels. With no operator bound, q=0 is only a best-case rejection test.
+    """
+    if q_max is not None and not 0 <= q_max < 1:
+        raise ValueError("q_max must lie in [0,1)")
+    scores, v, w = map(np.asarray, (scores, v, w))
+    if (
+        not len(scores)
+        or not len(v)
+        or v.shape != w.shape
+        or not np.isfinite(threshold)
+        or not np.isfinite(scores).all()
+        or not np.isfinite(v).all()
+        or not np.isfinite(w).all()
+        or (w <= 0).any()
+    ):
+        raise ValueError("Finite scores and positive pool weights required")
+    # Compare strict tails using exact integer ratios of the stored weights.
+    # Between pool jumps the target tail can only decrease.
+    order = np.argsort(v)
+    ratios = [float(x).as_integer_ratio() for x in w[order]]
+    scale = max(d for _, d in ratios)
+    sums = [0]
+    for num, den in ratios:
+        sums.append(sums[-1] + num * (scale // den))
+    grid = np.unique(np.r_[threshold, v[v >= threshold]])
+    ix = np.searchsorted(v[order], grid, side="right")
+    alarms = len(scores) - np.searchsorted(np.sort(scores), grid, side="right")
+    q = Fraction(str(q_max)) if q_max is not None else Fraction(0)
+    total = sums[-1]
+    mass = total - sums[ix[0]]
+    gap = max(
+        int(k) * total * q.denominator
+        - len(scores) * (total - sums[j]) * (q.denominator - q.numerator)
+        for k, j in zip(alarms, ix)
+    )
+    pool_ok = 20 * mass <= total
+
+    def status(ok):
+        if not ok:
+            return "failed"
+        return "bound_required" if q_max is None else "passed"
+
+    return dict(
+        threshold_h=float(threshold),
+        pool_tail=mass / total,
+        pool_tail_le_05=pool_ok,
+        target_count=len(scores),
+        alarm_count=int(alarms[0]),
+        q_max=q_max,
+        fails_at_h_for_all_bounds=bool(int(alarms[0]) * total > len(scores) * mass),
+        eq18_status=status(gap <= 0),
+        certificate_05=status(gap <= 0 and pool_ok),
+    )
+
+
 def tail(v, w, threshold, neg):
     # For strict > alarms evaluate weighted CDF minus test-negative CDF at the threshold
     # and every distinct subsequent pool value; only test jumps decrease this difference.
@@ -154,7 +211,7 @@ def verify_bounds():
 
 
 def stratified_policy(y, ranking, priority, budget, rng):
-    """Spend 80% of the audit in the top four score bands and 20% in the rest."""
+    """Only strata 1-4 can alarm. Stratum 5 supplies the denominator bound only."""
     n = len(y)
     strata = np.split(ranking, [n * pct // 100 for pct in (4, 8, 12, 16)])
     if any(
